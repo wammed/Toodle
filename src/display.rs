@@ -14,6 +14,7 @@ pub struct OutputEntry<O = WlOutput> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedOutput<O = WlOutput> {
     Active {
+        output: Option<O>,
         logical_size: (u32, u32),
     },
     Specific {
@@ -26,7 +27,7 @@ pub enum ResolvedOutput<O = WlOutput> {
 impl<O> ResolvedOutput<O> {
     pub fn logical_size(&self) -> (u32, u32) {
         match self {
-            ResolvedOutput::Active { logical_size } => *logical_size,
+            ResolvedOutput::Active { logical_size, .. } => *logical_size,
             ResolvedOutput::Specific { logical_size, .. } => *logical_size,
         }
     }
@@ -41,6 +42,14 @@ impl<O> ResolvedOutput<O> {
     pub fn specific_output(&self) -> Option<&O> {
         match self {
             ResolvedOutput::Active { .. } => None,
+            ResolvedOutput::Specific { output, .. } => Some(output),
+        }
+    }
+
+    /// Returns the underlying output handle to bind a layer surface to, if resolved.
+    pub fn bound_output(&self) -> Option<&O> {
+        match self {
+            ResolvedOutput::Active { output, .. } => output.as_ref(),
             ResolvedOutput::Specific { output, .. } => Some(output),
         }
     }
@@ -218,25 +227,56 @@ impl<O: Clone + PartialEq> OutputManager<O> {
         }
 
         // Active output fallback:
-        // 1. If an active output is explicitly designated, use its logical size.
+        // 1. If an active output is explicitly designated, bind to it and use its logical size.
         // 2. Otherwise, use the first output that has a known logical size.
-        // 3. Finally, fall back to self.fallback_resolution.
-        let active_size = self
+        // 3. Otherwise, use the first connected output.
+        // 4. Finally, fall back to self.fallback_resolution with no output handle.
+        let fallback_entry = self
             .active_output
             .as_ref()
             .and_then(|active| self.outputs.iter().find(|e| &e.output == active))
-            .and_then(|e| e.logical_size)
-            .or_else(|| {
-                self.outputs
-                    .iter()
-                    .find(|o| o.logical_size.is_some())
-                    .and_then(|o| o.logical_size)
-            })
-            .unwrap_or(self.fallback_resolution);
+            .or_else(|| self.outputs.iter().find(|o| o.logical_size.is_some()))
+            .or_else(|| self.outputs.first());
 
         ResolvedOutput::Active {
-            logical_size: active_size,
+            output: fallback_entry.map(|e| e.output.clone()),
+            logical_size: fallback_entry
+                .and_then(|e| e.logical_size)
+                .unwrap_or(self.fallback_resolution),
         }
+    }
+
+    /// Returns true once the user's preferred output (configured connector name, or primary/(0,0)
+    /// when configured as Default) has been reported by the Wayland compositor.
+    pub fn is_preferred_output_ready(
+        &self,
+        target_config_name: Option<&str>,
+        primary_name: Option<&str>,
+    ) -> bool {
+        if let Some(target) = target_config_name {
+            let clean_target = clean_display_name(target);
+            if !clean_target.is_empty() {
+                return matches!(
+                    self.resolve(Some(&clean_target)),
+                    ResolvedOutput::Specific { .. }
+                );
+            }
+        }
+
+        if let Some(primary) = primary_name {
+            let clean_primary = clean_display_name(primary);
+            if !clean_primary.is_empty() {
+                return self.outputs.iter().any(|e| {
+                    e.name
+                        .as_deref()
+                        .is_some_and(|n| clean_display_name(n).eq_ignore_ascii_case(&clean_primary))
+                });
+            }
+        }
+
+        self.outputs
+            .iter()
+            .any(|e| e.logical_position == Some((0, 0)))
     }
 
     /// Update target resolution and return (newly_resolved, changed).
@@ -264,6 +304,7 @@ pub struct DetectedDisplay {
     pub name: String,
     pub make: Option<String>,
     pub model: Option<String>,
+    pub position: Option<(i32, i32)>,
     pub is_enabled: bool,
     pub is_primary: bool,
 }
@@ -312,6 +353,33 @@ pub fn clean_display_name(s: &str) -> String {
     strip_ansi(s).trim().to_string()
 }
 
+/// Sort detected displays deterministically:
+/// enabled first -> explicit primary -> origin (0, 0) -> connector name ascending.
+pub fn sort_displays(displays: &mut [DetectedDisplay]) {
+    displays.sort_by(|a, b| {
+        b.is_enabled
+            .cmp(&a.is_enabled)
+            .then_with(|| b.is_primary.cmp(&a.is_primary))
+            .then_with(|| (b.position == Some((0, 0))).cmp(&(a.position == Some((0, 0)))))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+/// Find the authoritative primary output name from detected displays:
+/// 1. Enabled display marked `is_primary` (`Xwayland primary: true`).
+/// 2. Enabled display positioned at compositor origin `(0, 0)`.
+pub fn find_primary_output_name(displays: &[DetectedDisplay]) -> Option<String> {
+    displays
+        .iter()
+        .find(|d| d.is_enabled && d.is_primary)
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|d| d.is_enabled && d.position == Some((0, 0)))
+        })
+        .map(|d| d.name.clone())
+}
+
 /// Detect connected displays using `cosmic-randr list`
 pub fn detect_displays() -> Vec<DetectedDisplay> {
     let output = match Command::new("cosmic-randr").arg("list").output() {
@@ -331,15 +399,15 @@ pub fn detect_displays() -> Vec<DetectedDisplay> {
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
-    parse_cosmic_randr_list(&text)
+    let mut displays = parse_cosmic_randr_list(&text);
+    sort_displays(&mut displays);
+    displays
 }
 
 /// Query the authoritative primary output connector name from cosmic-randr, if available.
 pub fn detect_primary_output_name() -> Option<String> {
-    detect_displays()
-        .into_iter()
-        .find(|d| d.is_enabled && d.is_primary)
-        .map(|d| d.name)
+    let displays = detect_displays();
+    find_primary_output_name(&displays)
 }
 
 /// Detect primary or active screen resolution, defaulting to (2560, 1440) WQHD
@@ -406,6 +474,7 @@ pub fn parse_cosmic_randr_list(text: &str) -> Vec<DetectedDisplay> {
                     name,
                     make: None,
                     model: None,
+                    position: None,
                     is_enabled,
                     is_primary: false,
                 });
@@ -415,6 +484,14 @@ pub fn parse_cosmic_randr_list(text: &str) -> Vec<DetectedDisplay> {
                 disp.make = Some(stripped.trim().to_string());
             } else if let Some(stripped) = trimmed.strip_prefix("Model:") {
                 disp.model = Some(stripped.trim().to_string());
+            } else if let Some(stripped) = trimmed.strip_prefix("Position:") {
+                let mut parts = stripped.trim().split(',');
+                if let (Some(x_str), Some(y_str)) = (parts.next(), parts.next())
+                    && let (Ok(x), Ok(y)) =
+                        (x_str.trim().parse::<i32>(), y_str.trim().parse::<i32>())
+                {
+                    disp.position = Some((x, y));
+                }
             } else if trimmed.starts_with("Xwayland primary: true") {
                 disp.is_primary = true;
             }
@@ -464,10 +541,12 @@ mod tests {
         assert_eq!(list[0].name, "DP-2");
         assert_eq!(list[0].make.as_deref(), Some("LG Electronics"));
         assert_eq!(list[0].model.as_deref(), Some("LG ULTRAGEAR"));
+        assert_eq!(list[0].position, Some((2560, 0)));
         assert!(list[0].is_enabled);
         assert!(!list[0].is_primary);
 
         assert_eq!(list[1].name, "DP-1");
+        assert_eq!(list[1].position, Some((0, 0)));
         assert!(list[1].is_enabled);
         assert!(list[1].is_primary);
     }
@@ -489,17 +568,19 @@ mod tests {
         assert_eq!(mgr.fallback_resolution(), (1920, 1080));
         assert!(mgr.outputs().is_empty());
 
-        // Without connected displays, resolves to Active with fallback size
+        // Without connected displays, resolves to Active with fallback size and no output handle
         let (resolved, changed) = mgr.update_target(Some("DP-2"));
         assert!(changed);
         assert_eq!(
             resolved,
             ResolvedOutput::Active {
+                output: None,
                 logical_size: (1920, 1080)
             }
         );
         assert_eq!(resolved.logical_size(), (1920, 1080));
         assert_eq!(resolved.output_name(), None);
+        assert_eq!(resolved.bound_output(), None);
     }
 
     #[test]
@@ -588,10 +669,11 @@ mod tests {
         );
 
         let (init_resolved, _) = mgr.update_target(Some("DP-2"));
-        // Falls back to Active because DP-2 is not yet connected
+        // Falls back to Active bound to DP-1 because DP-2 is not yet connected
         assert_eq!(
             init_resolved,
             ResolvedOutput::Active {
+                output: Some(1),
                 logical_size: (1920, 1080)
             }
         );
@@ -627,6 +709,7 @@ mod tests {
         assert_eq!(
             unplugged_resolved,
             ResolvedOutput::Active {
+                output: Some(1),
                 logical_size: (1920, 1080)
             }
         );
@@ -681,15 +764,17 @@ mod tests {
         // When active output is set to DP-2 (id: 2)
         mgr.set_active_output(Some(2));
 
-        // Active fallback should resolve geometry matching DP-2 (3840x2160)
+        // Active fallback should resolve geometry and output handle matching DP-2 (3840x2160)
         let resolved = mgr.resolve(None);
         assert_eq!(
             resolved,
             ResolvedOutput::Active {
+                output: Some(2),
                 logical_size: (3840, 2160)
             }
         );
         assert_eq!(resolved.logical_size(), (3840, 2160));
+        assert_eq!(resolved.bound_output(), Some(&2));
 
         // And if active output is set to DP-1 (id: 1)
         mgr.set_active_output(Some(1));
@@ -697,10 +782,12 @@ mod tests {
         assert_eq!(
             resolved_1,
             ResolvedOutput::Active {
+                output: Some(1),
                 logical_size: (1920, 1080)
             }
         );
         assert_eq!(resolved_1.logical_size(), (1920, 1080));
+        assert_eq!(resolved_1.bound_output(), Some(&1));
     }
 
     #[test]
@@ -776,5 +863,117 @@ mod tests {
         // resolve(None) -> 3840x2160
         let resolved = mgr.resolve(None);
         assert_eq!(resolved.logical_size(), (3840, 2160));
+    }
+
+    #[test]
+    fn test_active_output_change_detected_for_identical_resolutions() {
+        let mut mgr = OutputManager::<u32>::new((2560, 1440));
+
+        // Both monitors are 2560x1440; DP-2 arrives first, then DP-1 (primary at 0,0)
+        mgr.handle_info_update(
+            &2,
+            Some("DP-2".to_string()),
+            Some((2560, 1440)),
+            Some((2560, 0)),
+            Some(1.0),
+        );
+        mgr.update_active_output(Some("DP-1"));
+        let (first_resolved, changed_first) = mgr.update_target(None);
+        assert!(changed_first);
+        assert_eq!(first_resolved.bound_output(), Some(&2));
+
+        // Now DP-1 arrives
+        mgr.handle_info_update(
+            &1,
+            Some("DP-1".to_string()),
+            Some((2560, 1440)),
+            Some((0, 0)),
+            Some(1.0),
+        );
+        mgr.update_active_output(Some("DP-1"));
+        let (second_resolved, changed_second) = mgr.update_target(None);
+        assert!(
+            changed_second,
+            "Switching active output between identical-resolution monitors must report changed=true"
+        );
+        assert_eq!(second_resolved.bound_output(), Some(&1));
+    }
+
+    #[test]
+    fn test_is_preferred_output_ready() {
+        let mut mgr = OutputManager::<u32>::new((2560, 1440));
+
+        // Only DP-2 (secondary) connected so far
+        mgr.handle_info_update(
+            &2,
+            Some("DP-2".to_string()),
+            Some((2560, 1440)),
+            Some((2560, 0)),
+            Some(1.0),
+        );
+
+        // Configured for DP-1: not ready yet
+        assert!(!mgr.is_preferred_output_ready(Some("DP-1"), Some("DP-1")));
+        // Configured for Default with primary_name = DP-1: not ready yet
+        assert!(!mgr.is_preferred_output_ready(None, Some("DP-1")));
+        // Configured for Default with no primary_name: waits for (0, 0)
+        assert!(!mgr.is_preferred_output_ready(None, None));
+
+        // Now DP-1 arrives at (0, 0)
+        mgr.handle_info_update(
+            &1,
+            Some("DP-1".to_string()),
+            Some((2560, 1440)),
+            Some((0, 0)),
+            Some(1.0),
+        );
+
+        assert!(mgr.is_preferred_output_ready(Some("DP-1"), Some("DP-1")));
+        assert!(mgr.is_preferred_output_ready(None, Some("DP-1")));
+        assert!(mgr.is_preferred_output_ready(None, None));
+    }
+
+    #[test]
+    fn test_sort_displays_and_find_primary_fallback() {
+        let mut displays = vec![
+            DetectedDisplay {
+                name: "HDMI-A-1".to_string(),
+                make: None,
+                model: None,
+                position: Some((0, 0)),
+                is_enabled: false,
+                is_primary: false,
+            },
+            DetectedDisplay {
+                name: "DP-2".to_string(),
+                make: None,
+                model: None,
+                position: Some((2560, 0)),
+                is_enabled: true,
+                is_primary: false,
+            },
+            DetectedDisplay {
+                name: "DP-1".to_string(),
+                make: None,
+                model: None,
+                position: Some((0, 0)),
+                is_enabled: true,
+                is_primary: false,
+            },
+        ];
+
+        sort_displays(&mut displays);
+        assert_eq!(displays[0].name, "DP-1");
+        assert_eq!(displays[1].name, "DP-2");
+        assert_eq!(displays[2].name, "HDMI-A-1");
+
+        // Without Xwayland primary flag, find_primary_output_name falls back to enabled (0, 0)
+        assert_eq!(find_primary_output_name(&displays).as_deref(), Some("DP-1"));
+
+        // Explicit Xwayland primary overrides (0, 0)
+        displays[1].is_primary = true;
+        sort_displays(&mut displays);
+        assert_eq!(displays[0].name, "DP-2");
+        assert_eq!(find_primary_output_name(&displays).as_deref(), Some("DP-2"));
     }
 }

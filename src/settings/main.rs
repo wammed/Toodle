@@ -49,6 +49,8 @@ enum Message {
     SetLongitude(String),
     SetTemperatureUnit(TemperatureUnit),
     SetOutput(String),
+    EditOutputInput(String),
+    ApplyManualOutput,
     RefreshDisplays,
     QuickCity(&'static str, f64, f64),
     ApplyLocation,
@@ -190,19 +192,18 @@ impl Application for SettingsApp {
             }
 
             Message::SetOutput(out) => {
-                let cleaned = clean_display_name(&out);
-                self.output_input = cleaned.clone();
-                let display_desc = if cleaned.is_empty() {
-                    self.config.display.output = None;
-                    "Default (Active Display)".to_string()
-                } else {
-                    self.config.display.output = Some(cleaned.clone());
-                    cleaned
-                };
-                self.save_config_with_status(Some(format!(
-                    "Target display set to '{}'. Widget relocated live!",
-                    display_desc
-                )));
+                self.apply_output_setting(out);
+                Task::none()
+            }
+
+            Message::EditOutputInput(raw) => {
+                self.output_input = raw;
+                Task::none()
+            }
+
+            Message::ApplyManualOutput => {
+                let raw = self.output_input.clone();
+                self.apply_output_setting(raw);
                 Task::none()
             }
 
@@ -256,6 +257,13 @@ impl Application for SettingsApp {
             }
 
             Message::Save => {
+                let cleaned_output = clean_display_name(&self.output_input);
+                self.output_input = cleaned_output.clone();
+                self.config.display.output = if cleaned_output.is_empty() {
+                    None
+                } else {
+                    Some(cleaned_output)
+                };
                 self.save_config_with_status(Some(
                     "Configuration saved. Active widget reloaded live!".into(),
                 ));
@@ -405,6 +413,22 @@ impl SettingsApp {
                 self.status_message = Some(format!("Failed to save configuration: {}", e));
             }
         }
+    }
+
+    fn apply_output_setting(&mut self, out: String) {
+        let cleaned = clean_display_name(&out);
+        self.output_input = cleaned.clone();
+        let display_desc = if cleaned.is_empty() {
+            self.config.display.output = None;
+            "Default (Active Display)".to_string()
+        } else {
+            self.config.display.output = Some(cleaned.clone());
+            cleaned
+        };
+        self.save_config_with_status(Some(format!(
+            "Target display set to '{}'. Widget relocated live!",
+            display_desc
+        )));
     }
 
     fn view_appearance_tab(&self) -> Element<'_, Message> {
@@ -656,11 +680,24 @@ impl SettingsApp {
         };
         display_list = display_list.push(default_btn);
 
-        // Detected displays from cosmic-randr
-        for disp in &self.detected_displays {
+        // Detected displays from cosmic-randr (enabled outputs only, sorted primary-first)
+        let enabled_displays: Vec<_> = self
+            .detected_displays
+            .iter()
+            .filter(|d| d.is_enabled)
+            .collect();
+        let has_explicit_primary = enabled_displays.iter().any(|d| d.is_primary);
+
+        for disp in &enabled_displays {
             let is_selected = !cur_target.is_empty() && cur_target.eq_ignore_ascii_case(&disp.name);
             let label = disp.label();
-            let primary_tag = if disp.is_primary { " [Primary]" } else { "" };
+            let is_effective_primary =
+                disp.is_primary || (!has_explicit_primary && disp.position == Some((0, 0)));
+            let primary_tag = if is_effective_primary {
+                " [Primary]"
+            } else {
+                ""
+            };
             let full_label = format!("{}{}", label, primary_tag);
 
             let btn = if is_selected {
@@ -677,7 +714,7 @@ impl SettingsApp {
             display_list = display_list.push(btn);
         }
 
-        if self.detected_displays.is_empty() {
+        if enabled_displays.is_empty() {
             let empty_hint = container(text(
                 "No displays automatically detected. You can manually enter the output name below."
             ).size(13))
@@ -694,8 +731,12 @@ impl SettingsApp {
             row![
                 text("Output:").size(14).width(Length::Fixed(80.0)),
                 text_input("e.g. DP-1, DP-2, HDMI-A-1", &self.output_input)
-                    .on_input(Message::SetOutput)
+                    .on_input(Message::EditOutputInput)
+                    .on_submit(|_| Message::ApplyManualOutput)
                     .width(Length::Fixed(260.0)),
+                button::suggested("Apply")
+                    .padding([8, 12])
+                    .on_press(Message::ApplyManualOutput),
                 button::standard("Clear (Default)")
                     .padding([8, 12])
                     .on_press(Message::SetOutput(String::new())),

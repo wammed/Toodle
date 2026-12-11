@@ -17,7 +17,7 @@ use tracing::info;
 
 use std::sync::Arc;
 use toodle::config::Config;
-use toodle::display::{OutputManager, ResolvedOutput, clean_display_name};
+use toodle::display::{OutputManager, clean_display_name};
 use toodle::popup::{self, PopupMessage};
 use toodle::weather::{
     WeatherCache, WeatherData, WeatherError, WeatherService, weather_update_stream,
@@ -40,7 +40,7 @@ struct ToodleApp {
     weather: Option<WeatherData>,
     weather_error: bool,
     weather_generation: u64,
-    widget_surface_id: SurfaceId,
+    widget_surface_id: Option<SurfaceId>,
     popup_surface_id: Option<SurfaceId>,
     active_popup: Option<ActivePopup>,
     edit_panel_surface_id: Option<SurfaceId>,
@@ -61,6 +61,7 @@ enum Message {
         result: Result<WeatherData, WeatherError>,
     },
     WaylandOutput(OutputEvent, WlOutput),
+    StartupFallback,
 }
 
 impl From<WidgetMessage> for Message {
@@ -82,13 +83,41 @@ impl From<EditMessage> for Message {
 }
 
 impl ToodleApp {
+    fn apply_output_info(
+        &mut self,
+        wl_output: &WlOutput,
+        info: cosmic::cctk::sctk::output::OutputInfo,
+    ) {
+        let logical_size = info.logical_size.and_then(|(w, h)| {
+            if w > 0 && h > 0 {
+                Some((w as u32, h as u32))
+            } else {
+                None
+            }
+        });
+        let logical_position = info.logical_position.or(Some(info.location));
+        let scale_factor = if info.scale_factor > 0 {
+            Some(info.scale_factor as f64)
+        } else {
+            None
+        };
+        self.output_manager.handle_info_update(
+            wl_output,
+            info.name,
+            logical_size,
+            logical_position,
+            scale_factor,
+        );
+    }
+
     fn target_iced_output(&self) -> IcedOutput {
         match self
             .output_manager
             .resolve(self.config.display.output.as_deref())
+            .bound_output()
         {
-            ResolvedOutput::Specific { output, .. } => IcedOutput::Output(output),
-            ResolvedOutput::Active { .. } => IcedOutput::Active,
+            Some(output) => IcedOutput::Output(output.clone()),
+            None => IcedOutput::Active,
         }
     }
 
@@ -98,9 +127,9 @@ impl ToodleApp {
     }
 
     fn recreate_widget(&mut self) -> Task<Message> {
-        let old_id = self.widget_surface_id;
+        let old_id = self.widget_surface_id.take();
         let new_id = SurfaceId::unique();
-        self.widget_surface_id = new_id;
+        self.widget_surface_id = Some(new_id);
 
         let (resolved, _) = self
             .output_manager
@@ -109,9 +138,9 @@ impl ToodleApp {
         let (anchor, (top, right, bottom, left), (w, h), _scale) =
             self.config.layout.calculate_geometry(target_w, target_h);
 
-        let target_output = match &resolved {
-            ResolvedOutput::Specific { output, .. } => IcedOutput::Output(output.clone()),
-            ResolvedOutput::Active { .. } => IcedOutput::Active,
+        let target_output = match resolved.bound_output() {
+            Some(output) => IcedOutput::Output(output.clone()),
+            None => IcedOutput::Active,
         };
 
         let widget_settings = SctkLayerSurfaceSettings {
@@ -138,10 +167,11 @@ impl ToodleApp {
             self.config.display.output, resolved
         );
 
-        let mut tasks = vec![
-            layer_cmd::destroy_layer_surface(old_id),
-            layer_cmd::get_layer_surface(widget_settings),
-        ];
+        let mut tasks = Vec::new();
+        if let Some(old_id) = old_id {
+            tasks.push(layer_cmd::destroy_layer_surface(old_id));
+        }
+        tasks.push(layer_cmd::get_layer_surface(widget_settings));
 
         if let Some(popup_id) = self.popup_surface_id.take() {
             tasks.push(layer_cmd::destroy_layer_surface(popup_id));
@@ -174,42 +204,9 @@ impl Application for ToodleApp {
         core.set_auto_blur(Default::default());
         core.set_auto_corner_radius(Default::default());
         let config = Config::load();
-        let widget_surface_id = SurfaceId::unique();
 
         let fallback_res = toodle::display::detect_primary_resolution();
-        let mut output_manager: OutputManager<WlOutput> = OutputManager::new(fallback_res);
-        let primary_name = toodle::display::detect_primary_output_name();
-        let initial_active = output_manager.determine_active_output(primary_name.as_deref());
-        output_manager.set_active_output(initial_active);
-        let (initial_resolved, _) = output_manager.update_target(config.display.output.as_deref());
-        let (screen_w, screen_h) = initial_resolved.logical_size();
-        let (anchor, (top, right, bottom, left), (w, h), _scale) =
-            config.layout.calculate_geometry(screen_w, screen_h);
-        let target_output = match &initial_resolved {
-            ResolvedOutput::Specific { output, .. } => IcedOutput::Output(output.clone()),
-            ResolvedOutput::Active { .. } => IcedOutput::Active,
-        };
-
-        let widget_settings = SctkLayerSurfaceSettings {
-            id: widget_surface_id,
-            layer: Layer::Bottom,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            input_zone: Some(widget::content_bounds(&config)),
-            anchor,
-            output: target_output,
-            namespace: "toodle-widget".to_string(),
-            margin: IcedMargin {
-                top,
-                right,
-                bottom,
-                left,
-            },
-            size: Some((Some(w), Some(h))),
-            exclusive_zone: 0,
-            size_limits: Limits::NONE,
-        };
-
-        let create_widget_task = layer_cmd::get_layer_surface(widget_settings);
+        let output_manager: OutputManager<WlOutput> = OutputManager::new(fallback_res);
 
         // Load embedded fonts on startup
         let load_fonts_tasks: Vec<_> = toodle::clock::fonts::embedded_fonts()
@@ -238,10 +235,18 @@ impl Application for ToodleApp {
             })
         };
 
+        // Defer initial layer surface creation until Wayland outputs arrive so we bind
+        // directly to the configured or primary WlOutput, with a fallback timer if missing.
+        let startup_fallback_task = Task::future(async {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            cosmic::Action::from(Message::StartupFallback)
+        });
+
         let initial_tasks = Task::batch(
-            std::iter::once(create_widget_task)
-                .chain(load_fonts_tasks)
-                .chain(std::iter::once(initial_weather_task)),
+            load_fonts_tasks
+                .into_iter()
+                .chain(std::iter::once(initial_weather_task))
+                .chain(std::iter::once(startup_fallback_task)),
         );
 
         let app = Self {
@@ -252,7 +257,7 @@ impl Application for ToodleApp {
             weather: cached_weather,
             weather_error: false,
             weather_generation: 1,
-            widget_surface_id,
+            widget_surface_id: None,
             popup_surface_id: None,
             active_popup: None,
             edit_panel_surface_id: None,
@@ -388,7 +393,9 @@ impl Application for ToodleApp {
 
                 tasks.push(layer_cmd::get_layer_surface(panel_settings));
                 // Set entire widget surface to accept input
-                tasks.push(layer_cmd::set_input_zone(self.widget_surface_id, None));
+                if let Some(widget_id) = self.widget_surface_id {
+                    tasks.push(layer_cmd::set_input_zone(widget_id, None));
+                }
                 Task::batch(tasks)
             }
 
@@ -539,10 +546,12 @@ impl Application for ToodleApp {
 
                 self.state = WidgetState::Normal;
 
-                tasks.push(layer_cmd::set_input_zone(
-                    self.widget_surface_id,
-                    Some(widget::content_bounds(&self.config)),
-                ));
+                if let Some(widget_id) = self.widget_surface_id {
+                    tasks.push(layer_cmd::set_input_zone(
+                        widget_id,
+                        Some(widget::content_bounds(&self.config)),
+                    ));
+                }
 
                 Task::batch(tasks)
             }
@@ -558,27 +567,19 @@ impl Application for ToodleApp {
                 self.active_popup = None;
 
                 self.state = WidgetState::Normal;
-                let (screen_w, screen_h) = self.target_screen_dimensions();
-                let (anchor, (top, right, bottom, left), (w, h), _) =
-                    self.config.layout.calculate_geometry(screen_w, screen_h);
+                if let Some(widget_id) = self.widget_surface_id {
+                    let (screen_w, screen_h) = self.target_screen_dimensions();
+                    let (anchor, (top, right, bottom, left), (w, h), _) =
+                        self.config.layout.calculate_geometry(screen_w, screen_h);
 
-                tasks.push(layer_cmd::set_anchor(self.widget_surface_id, anchor));
-                tasks.push(layer_cmd::set_margin(
-                    self.widget_surface_id,
-                    top,
-                    right,
-                    bottom,
-                    left,
-                ));
-                tasks.push(layer_cmd::set_size(
-                    self.widget_surface_id,
-                    Some(w),
-                    Some(h),
-                ));
-                tasks.push(layer_cmd::set_input_zone(
-                    self.widget_surface_id,
-                    Some(widget::content_bounds(&self.config)),
-                ));
+                    tasks.push(layer_cmd::set_anchor(widget_id, anchor));
+                    tasks.push(layer_cmd::set_margin(widget_id, top, right, bottom, left));
+                    tasks.push(layer_cmd::set_size(widget_id, Some(w), Some(h)));
+                    tasks.push(layer_cmd::set_input_zone(
+                        widget_id,
+                        Some(widget::content_bounds(&self.config)),
+                    ));
+                }
 
                 Task::batch(tasks)
             }
@@ -586,20 +587,17 @@ impl Application for ToodleApp {
             Message::Edit(msg) => {
                 let (screen_w, screen_h) = self.target_screen_dimensions();
                 if let WidgetState::Edit(edit_state) = &mut self.state {
+                    let Some(widget_id) = self.widget_surface_id else {
+                        return Task::none();
+                    };
                     match msg {
                         EditMessage::SetGridPosition(pos) => {
                             edit_state.update(EditMessage::SetGridPosition(pos));
                             let (anchor, (top, right, bottom, left), _size, _scale) =
                                 edit_state.layout.calculate_geometry(screen_w, screen_h);
                             Task::batch(vec![
-                                layer_cmd::set_anchor(self.widget_surface_id, anchor),
-                                layer_cmd::set_margin(
-                                    self.widget_surface_id,
-                                    top,
-                                    right,
-                                    bottom,
-                                    left,
-                                ),
+                                layer_cmd::set_anchor(widget_id, anchor),
+                                layer_cmd::set_margin(widget_id, top, right, bottom, left),
                             ])
                         }
                         EditMessage::SetSizeStage(stage) => {
@@ -607,15 +605,9 @@ impl Application for ToodleApp {
                             let (anchor, (top, right, bottom, left), (w, h), _scale) =
                                 edit_state.layout.calculate_geometry(screen_w, screen_h);
                             Task::batch(vec![
-                                layer_cmd::set_size(self.widget_surface_id, Some(w), Some(h)),
-                                layer_cmd::set_anchor(self.widget_surface_id, anchor),
-                                layer_cmd::set_margin(
-                                    self.widget_surface_id,
-                                    top,
-                                    right,
-                                    bottom,
-                                    left,
-                                ),
+                                layer_cmd::set_size(widget_id, Some(w), Some(h)),
+                                layer_cmd::set_anchor(widget_id, anchor),
+                                layer_cmd::set_margin(widget_id, top, right, bottom, left),
                             ])
                         }
                         EditMessage::Save | EditMessage::Cancel => Task::none(),
@@ -626,12 +618,21 @@ impl Application for ToodleApp {
             }
 
             Message::ConfigReloaded(new_config) => {
-                // If config has not changed (e.g. triggered by our own Save), do nothing!
-                if self.config == new_config {
+                let primary_name = toodle::display::detect_primary_output_name();
+                self.output_manager
+                    .update_active_output(primary_name.as_deref());
+                let desired_resolved = self
+                    .output_manager
+                    .resolve(new_config.display.output.as_deref());
+                let output_out_of_sync = self.widget_surface_id.is_none()
+                    || self.output_manager.current_resolved() != Some(&desired_resolved);
+
+                // If config has not changed and the live surface already matches, do nothing!
+                if self.config == new_config && !output_out_of_sync {
                     return Task::none();
                 }
 
-                info!("Config reloaded via file watcher from external change");
+                info!("Config reloaded via file watcher");
                 let old_output_clean = self
                     .config
                     .display
@@ -676,39 +677,26 @@ impl Application for ToodleApp {
                     }));
                 }
 
-                if display_changed {
+                if display_changed || output_out_of_sync {
                     info!(
-                        "Display target changed to {:?}. Recreating widget surface.",
+                        "Display target changed or out of sync ({:?}). Recreating widget surface.",
                         self.config.display.output
                     );
-                    let primary_name = toodle::display::detect_primary_output_name();
-                    let active = self
-                        .output_manager
-                        .determine_active_output(primary_name.as_deref());
-                    self.output_manager.set_active_output(active);
                     tasks.push(self.recreate_widget());
                     return Task::batch(tasks);
                 }
 
-                if let WidgetState::Normal = self.state {
+                if let WidgetState::Normal = self.state
+                    && let Some(widget_id) = self.widget_surface_id
+                {
                     let (target_w, target_h) = self.target_screen_dimensions();
                     let (anchor, (top, right, bottom, left), (w, h), _) =
                         self.config.layout.calculate_geometry(target_w, target_h);
-                    tasks.push(layer_cmd::set_anchor(self.widget_surface_id, anchor));
-                    tasks.push(layer_cmd::set_margin(
-                        self.widget_surface_id,
-                        top,
-                        right,
-                        bottom,
-                        left,
-                    ));
-                    tasks.push(layer_cmd::set_size(
-                        self.widget_surface_id,
-                        Some(w),
-                        Some(h),
-                    ));
+                    tasks.push(layer_cmd::set_anchor(widget_id, anchor));
+                    tasks.push(layer_cmd::set_margin(widget_id, top, right, bottom, left));
+                    tasks.push(layer_cmd::set_size(widget_id, Some(w), Some(h)));
                     tasks.push(layer_cmd::set_input_zone(
-                        self.widget_surface_id,
+                        widget_id,
                         Some(widget::content_bounds(&self.config)),
                     ));
                 }
@@ -716,46 +704,53 @@ impl Application for ToodleApp {
                 Task::batch(tasks)
             }
 
+            Message::StartupFallback => {
+                if self.widget_surface_id.is_none() {
+                    let primary_name = toodle::display::detect_primary_output_name();
+                    self.output_manager
+                        .update_active_output(primary_name.as_deref());
+                    info!(
+                        "Startup fallback timer fired before preferred output {:?} became ready; creating widget on best available output.",
+                        self.config.display.output
+                    );
+                    return self.recreate_widget();
+                }
+                Task::none()
+            }
+
             Message::WaylandOutput(output_event, wl_output) => {
                 match output_event {
                     OutputEvent::Created(info_opt) => {
-                        let name = info_opt.and_then(|info| info.name);
-                        self.output_manager.handle_created(wl_output, name);
-                        // Defer surface recreation until InfoUpdate delivers confirmed geometry
-                        return Task::none();
+                        if let Some(info) = info_opt {
+                            self.apply_output_info(&wl_output, info);
+                        } else {
+                            self.output_manager.handle_created(wl_output, None);
+                        }
                     }
                     OutputEvent::InfoUpdate(info) => {
-                        let logical_size = info.logical_size.and_then(|(w, h)| {
-                            if w > 0 && h > 0 {
-                                Some((w as u32, h as u32))
-                            } else {
-                                None
-                            }
-                        });
-                        let logical_position = info.logical_position.or(Some(info.location));
-                        self.output_manager.handle_info_update(
-                            &wl_output,
-                            info.name,
-                            logical_size,
-                            logical_position,
-                            None,
-                        );
-
-                        // Runtime wiring: Authoritatively determine and set active output
-                        let primary_name = toodle::display::detect_primary_output_name();
-                        let active = self
-                            .output_manager
-                            .determine_active_output(primary_name.as_deref());
-                        self.output_manager.set_active_output(active);
+                        self.apply_output_info(&wl_output, info);
                     }
                     OutputEvent::Removed => {
                         self.output_manager.handle_removed(&wl_output);
-                        let primary_name = toodle::display::detect_primary_output_name();
-                        let active = self
-                            .output_manager
-                            .determine_active_output(primary_name.as_deref());
-                        self.output_manager.set_active_output(active);
                     }
+                }
+
+                let primary_name = toodle::display::detect_primary_output_name();
+                self.output_manager
+                    .update_active_output(primary_name.as_deref());
+
+                if self.widget_surface_id.is_none() {
+                    if self.output_manager.is_preferred_output_ready(
+                        self.config.display.output.as_deref(),
+                        primary_name.as_deref(),
+                    ) {
+                        info!(
+                            "Preferred display output {:?} is ready; creating initial widget surface.",
+                            self.config.display.output
+                        );
+                        return self.recreate_widget();
+                    }
+                    return Task::none();
                 }
 
                 // Check if target display state transitioned (e.g. monitor connected, disconnected, or changed)
@@ -822,7 +817,7 @@ impl Application for ToodleApp {
     }
 
     fn view_window(&self, id: SurfaceId) -> Element<'_, Self::Message> {
-        if id == self.widget_surface_id {
+        if Some(id) == self.widget_surface_id {
             widget::view_widget(
                 &self.state,
                 &self.config,
